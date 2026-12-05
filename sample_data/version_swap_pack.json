@@ -1,0 +1,86 @@
+{
+  "dataset": "version_swap_pack",
+  "description": "原子换版场景包：旧版 ED-A-AMD-2026 -> 新版 ED-A-AMD-2026-R2；新版未重述租金故沿用旧值，违约金/通知期/保证金/生效日并列更新；另含重叠与已废弃入库拒绝探针及台账重估问询。",
+  "lease_id": "LEASE-A-2024-01",
+  "tenant_id": "TENANT-AURORA",
+  "replace_request": {
+    "old_edition_id": "ED-A-AMD-2026",
+    "expected_old_version": 1,
+    "reason": "2026年Q2重新谈判签署修订二版，原子替换2026版提前解约条款",
+    "effective_at": "2026-04-01T00:00:00Z",
+    "adjudicate": true,
+    "new_edition": {
+      "edition_id": "ED-A-AMD-2026-R2",
+      "lease_id": "LEASE-A-2024-01",
+      "edition_type": "amendment",
+      "effective_start": "2026-04-01T00:00:00Z",
+      "effective_end": "2027-01-01T00:00:00Z",
+      "status": "active",
+      "version": 1,
+      "supersedes_id": "ED-A-AMD-2026",
+      "raw_text": "补充条款 3.2 / Clause 7.3(c) 2026年修订二版提前解约违约金与通知期\n自２０２６年４月１日起，原2026版提前解约优惠失效。提前解约书面通知期恢复为１２０日，违约金调整为剩余租期月租金的２０％，且须扣除１．５个月租赁保证金。"
+    }
+  },
+  "overlap_reject_candidate": {
+    "edition_id": "ED-A-AMD-2026-R2-DRAFT-OVERLAP",
+    "lease_id": "LEASE-A-2024-01",
+    "edition_type": "amendment",
+    "effective_start": "2026-05-01T00:00:00Z",
+    "effective_end": "2026-09-01T00:00:00Z",
+    "status": "active",
+    "version": 1,
+    "supersedes_id": "ED-A-AMD-2026-R2",
+    "raw_text": "补充条款 9.9 / Clause 7.3(d) 重叠草拟版（应被严格入库拒绝）\n自２０２６年５月１日起草拟的通知期为６０日，违约金为剩余租期月租金的３０％。"
+  },
+  "deprecated_reject_candidate": {
+    "edition_id": "ED-A-AMD-2026",
+    "lease_id": "LEASE-A-2024-01",
+    "edition_type": "amendment",
+    "effective_start": "2026-01-01T00:00:00Z",
+    "effective_end": "2027-01-01T00:00:00Z",
+    "status": "active",
+    "version": 1,
+    "supersedes_id": null,
+    "raw_text": "陈旧2026版被作废后重复入库（应因 EDITION_ALREADY_DEPRECATED 被拒绝）。"
+  },
+  "candidate_deprecated_payload": {
+    "edition_id": "ED-A-AMD-2026-OLD-REPACK",
+    "lease_id": "LEASE-A-2024-01",
+    "edition_type": "amendment",
+    "effective_start": "2026-01-01T00:00:00Z",
+    "effective_end": "2026-04-01T00:00:00Z",
+    "status": "superseded",
+    "version": 1,
+    "supersedes_id": null,
+    "raw_text": "自带 superseded 状态的候选版本（应因 CANDIDATE_DEPRECATED 被拒绝）。"
+  },
+  "two_step_gap_query": {
+    "session_id": "SES-TWO-STEP-GAP",
+    "turn_id": 1,
+    "tenant_id": "TENANT-AURORA",
+    "building_id": "TOWER-A",
+    "as_of": "2026-05-01T00:00:00Z",
+    "question": "提前解约书面通知期和违约金比例是多少？",
+    "expect_fallback_edition": "ED-A-BASE-V1"
+  },
+  "historical_queries": [
+    {
+      "probe_id": "HIST-POST-SWAP-TERM",
+      "session_id": "SES-HIST-TERM",
+      "as_of": "2026-05-01T00:00:00Z",
+      "question": "提前解约书面通知期和违约金比例是多少？",
+      "expected_before_edition": "ED-A-AMD-2026",
+      "expected_after_edition": "ED-A-AMD-2026-R2",
+      "topic": "termination"
+    },
+    {
+      "probe_id": "HIST-MASTER-AREA",
+      "session_id": "SES-HIST-MASTER",
+      "as_of": "2026-05-01T00:00:00Z",
+      "question": "A-1801及A-1802单元的计租建筑面积是多少？",
+      "expected_before_edition": "ED-A-BASE-V1",
+      "expected_after_edition": "ED-A-BASE-V1",
+      "topic": "premises"
+    }
+  ]
+}

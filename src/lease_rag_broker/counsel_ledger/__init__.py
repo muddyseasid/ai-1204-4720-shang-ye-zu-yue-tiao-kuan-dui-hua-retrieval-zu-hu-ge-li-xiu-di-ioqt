@@ -7,6 +7,15 @@ from lease_rag_broker.counsel_ledger.contracts import (
     LedgerSummary,
 )
 from lease_rag_broker.counsel_ledger.service import CounselLedgerService
+from lease_rag_broker.version_swap import (
+    AtomicReplaceRequest,
+    AtomicReplaceResult,
+    ConflictDetail,
+    EditionConflictError,
+    HandoverReceipt,
+    LedgerAdjudicationReport,
+    VersionSwapService,
+)
 
 __all__ = [
     "CounselLedgerService",
@@ -14,4 +23,12 @@ __all__ = [
     "CounselReceipt",
     "HopTrace",
     "LedgerSummary",
+    # M8 atomic swap / handover / adjudication
+    "VersionSwapService",
+    "AtomicReplaceRequest",
+    "AtomicReplaceResult",
+    "HandoverReceipt",
+    "ConflictDetail",
+    "EditionConflictError",
+    "LedgerAdjudicationReport",
 ]

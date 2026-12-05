@@ -15,6 +15,7 @@ from lease_rag_broker.core import LeaseStore, OptimisticLockError, load_policy_c
 from lease_rag_broker.counsel_ledger import CounselLedgerService, CounselQueryRequest
 from lease_rag_broker.dialogue_anchor import DialogueTurn
 from lease_rag_broker.tenant_isolator import AclUpdateRequest
+from lease_rag_broker.version_swap import EditionConflictError
 
 
 def _default_project_root() -> Path:
@@ -29,6 +30,60 @@ def _default_sample_dir() -> Path:
 def _default_policy_path() -> Path:
     env_path = os.environ.get("LEASE_BROKER_POLICY")
     return Path(env_path) if env_path else _default_project_root() / "configs" / "lease_policy.json"
+
+
+def _build_replace_request(args: argparse.Namespace) -> dict[str, Any]:
+    """Assemble an atomic replace request dict from --edition-json and/or --pack."""
+    payload: dict[str, Any] = {"adjudicate": not getattr(args, "no_adjudicate", False)}
+
+    if args.edition_json:
+        edition_path = Path(args.edition_json)
+        edition = json.loads(edition_path.read_text(encoding="utf-8"))
+        payload["new_edition"] = edition
+
+    if args.pack:
+        pack = json.loads(Path(args.pack).read_text(encoding="utf-8"))
+        request_block = pack.get(args.request_key)
+        if isinstance(request_block, dict) and (request_block.get("new_edition") or request_block.get("edition")):
+            # Pack carries a full replace_request envelope.
+            payload.update({k: v for k, v in request_block.items() if k != "adjudicate"})
+            payload["adjudicate"] = not getattr(args, "no_adjudicate", False)
+        else:
+            edition = pack.get(args.edition_key)
+            if not isinstance(edition, dict):
+                raise ValueError(
+                    f"Pack {args.pack} has no edition object under key '{args.edition_key}'"
+                )
+            payload["new_edition"] = edition
+            expiry_cfg = pack.get("expiry_mutation") or pack.get("replace_request") or {}
+            if args.old_edition_id is None:
+                payload["old_edition_id"] = (
+                    expiry_cfg.get("old_edition_id")
+                    or expiry_cfg.get("edition_id")
+                    or edition.get("supersedes_id")
+                )
+            if args.expected_version is None and expiry_cfg.get("expected_version") is not None:
+                payload["expected_old_version"] = int(expiry_cfg["expected_version"])
+            if args.reason is None and expiry_cfg.get("reason"):
+                payload["reason"] = expiry_cfg["reason"]
+            if args.effective_at is None and expiry_cfg.get("effective_at"):
+                payload["effective_at"] = expiry_cfg["effective_at"]
+            elif args.effective_at is None and expiry_cfg.get("expired_at"):
+                payload["effective_at"] = expiry_cfg["expired_at"]
+
+    if "new_edition" not in payload:
+        raise ValueError("replace-edition requires --edition-json or --pack with a replacement edition")
+
+    if args.old_edition_id is not None:
+        payload["old_edition_id"] = args.old_edition_id
+    if args.expected_version is not None:
+        payload["expected_old_version"] = args.expected_version
+    if args.reason is not None:
+        payload["reason"] = args.reason
+    if args.effective_at is not None:
+        payload["effective_at"] = args.effective_at
+    payload.setdefault("reason", "cli_atomic_replace")
+    return payload
 
 
 def _bootstrap_broker(
@@ -290,6 +345,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--superseded-by", default=None)
     p_exp.add_argument("--expired-at", default=None)
 
+    p_rep = sub.add_parser(
+        "replace-edition",
+        aliases=["swap-edition", "atomic-replace", "swap"],
+        help="原子换版：校验通过后同一事务作废旧版并入库新版，输出交接回执与台账改判报告",
+    )
+    p_rep.add_argument("--edition-json", default=None, help="新版 edition 对象 JSON 文件路径")
+    p_rep.add_argument("--pack", default=None, help="换版数据包 JSON（如 sample_data/version_swap_pack.json）")
+    p_rep.add_argument("--edition-key", default="replacement_edition", help="数据包内新版对象键名")
+    p_rep.add_argument("--request-key", default="replace_request", help="数据包内换版请求键名（存在时优先使用）")
+    p_rep.add_argument("--old-edition-id", default=None)
+    p_rep.add_argument("--expected-version", type=int, default=None)
+    p_rep.add_argument("--reason", default=None, help="变更原因（默认取数据包/请求内原因，再缺省 cli_atomic_replace）")
+    p_rep.add_argument("--effective-at", default=None)
+    p_rep.add_argument("--no-adjudicate", action="store_true", help="只换版，不生成台账改判报告")
+
+    p_hand = sub.add_parser("handover", help="查询换版交接回执（按 swap-id 或租约）")
+    p_hand.add_argument("--swap-id", default=None)
+    p_hand.add_argument("--lease", default=None)
+    p_hand.add_argument("--limit", type=int, default=20)
+
+    p_adj = sub.add_parser("adjudicate-swap", help="对已完成的换版重新生成台账改判/保持报告")
+    p_adj.add_argument("--swap-id", required=True)
+
     p_acl = sub.add_parser("update-tenant-acl", help="按乐观锁版本号更新租户隔离授权并失效缓存")
     p_acl.add_argument("--tenant", required=True)
     p_acl.add_argument("--expected-version", type=int, required=True)
@@ -349,6 +427,46 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"error": str(exc)}, ensure_ascii=False, indent=2), file=sys.stderr)
                 return 2
             print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
+            return 0
+        if args.command in ("replace-edition", "swap-edition", "atomic-replace", "swap"):
+            request_payload = _build_replace_request(args)
+            try:
+                result = broker.replace_edition(request_payload, adjudicate=not args.no_adjudicate)
+            except EditionConflictError as exc:
+                print(json.dumps(exc.to_dict(), ensure_ascii=False, indent=2), file=sys.stderr)
+                return 3
+            except OptimisticLockError as exc:
+                print(json.dumps({"error": str(exc), "code": "OPTIMISTIC_LOCK_CONFLICT"}, ensure_ascii=False, indent=2), file=sys.stderr)
+                return 2
+            except (KeyError, ValueError) as exc:
+                print(json.dumps({"error": str(exc)}, ensure_ascii=False, indent=2), file=sys.stderr)
+                return 1
+            print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "handover":
+            if args.swap_id:
+                handover = broker.get_handover_receipt(args.swap_id)
+                if handover is None:
+                    print(json.dumps({"error": f"Handover receipt not found: {args.swap_id}"}, ensure_ascii=False))
+                    return 1
+                print(json.dumps(handover, ensure_ascii=False, indent=2))
+                return 0
+            payload = {"handovers": broker.list_handover_receipts(lease_id=args.lease, limit=args.limit)}
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "adjudicate-swap":
+            handover = broker.get_handover_receipt(args.swap_id)
+            if handover is None:
+                print(json.dumps({"error": f"Handover receipt not found: {args.swap_id}"}, ensure_ascii=False), file=sys.stderr)
+                return 1
+            report = broker.adjudicate_swap(
+                swap_id=args.swap_id,
+                lease_id=handover["lease_id"],
+                tenant_id=handover["tenant_id"],
+                invalidated_edition_ids={handover["old_edition_id"]},
+                switch_at=handover["switch_at"],
+            )
+            print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
             return 0
         if args.command == "update-tenant-acl":
             buildings = tuple(x.strip() for x in args.buildings.split(",") if x.strip())

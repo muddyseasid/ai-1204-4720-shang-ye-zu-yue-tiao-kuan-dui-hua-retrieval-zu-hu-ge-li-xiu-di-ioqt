@@ -66,17 +66,25 @@ def build_hop_traces(
         HopTrace(
             hop_index=4,
             stage="amendment_expiry",
-            status="conflict_flagged" if window.overlap_conflicts else ("empty" if window.empty_state_code else "ok"),
+            status=(
+                "master_fallback"
+                if window.version_gap
+                else ("conflict_flagged" if window.overlap_conflicts else ("empty" if window.empty_state_code else "ok"))
+            ),
             summary=(
                 f"Active editions={len(window.active_edition_ids)}, "
                 f"excluded={len(window.excluded_edition_ids)}, "
                 f"overlaps={len(window.overlap_conflicts)}"
+                + (f", version_gap -> master fallback {list(window.master_fallback_edition_ids)}"
+                   if window.version_gap else "")
             ),
             metrics={
                 "amendment_digest": window.amendment_digest,
                 "active_editions": list(window.active_edition_ids),
                 "excluded_editions": list(window.excluded_edition_ids),
                 "overlap_count": len(window.overlap_conflicts),
+                "version_gap": bool(window.version_gap),
+                "master_fallback_edition_ids": list(window.master_fallback_edition_ids),
             },
         ),
         HopTrace(
@@ -160,6 +168,7 @@ def assemble_counsel_receipt(
         "citations": list(citations_dicts),
         "hops": [h.to_dict() for h in hops],
         "created_at": created_at,
+        "master_fallback_edition_ids": list(window.master_fallback_edition_ids),
     }
     receipt_hash = compute_receipt_hash(draft_payload)
     return CounselReceipt(
@@ -186,6 +195,7 @@ def assemble_counsel_receipt(
         hops=hops,
         receipt_hash=receipt_hash,
         created_at=created_at,
+        master_fallback_edition_ids=window.master_fallback_edition_ids,
     )
 
 

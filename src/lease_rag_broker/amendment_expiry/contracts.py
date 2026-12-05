@@ -55,6 +55,10 @@ class WindowResolutionResult:
     edition_statuses: tuple[AmendmentWindowStatus, ...]
     overlap_conflicts: tuple[WindowOverlapConflict, ...] = field(default_factory=tuple)
     empty_state_code: str = ""
+    # Two-step swap gap: when the superseded amendment is retired but its successor
+    # is not ingested yet, queries explicitly fall back to the master lease.
+    version_gap: bool = False
+    master_fallback_edition_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -67,6 +71,8 @@ class WindowResolutionResult:
             "overlap_conflicts": [c.to_dict() for c in self.overlap_conflicts],
             "edition_statuses": [s.to_dict() for s in self.edition_statuses],
             "empty_state_code": self.empty_state_code,
+            "version_gap": self.version_gap,
+            "master_fallback_edition_ids": list(self.master_fallback_edition_ids),
         }
 
 

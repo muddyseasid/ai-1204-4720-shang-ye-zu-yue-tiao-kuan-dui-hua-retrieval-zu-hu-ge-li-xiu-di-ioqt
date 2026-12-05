@@ -70,6 +70,20 @@ class AmendmentExpiryService:
         amendment_digest = self.store.compute_tenant_amendment_digest(tenant_id, as_of)
         empty_code = "NO_ACTIVE_AMENDMENT_EDITION" if not active_chunks else ""
 
+        # Two-step swap gap detection: no effective supplemental amendment at as_of
+        # (old retired, successor not yet ingested) but the master lease remains in
+        # its half-open window -> queries fall back to the master lease editions.
+        effective_amendments = [
+            s for s in statuses if s.is_effective_at_ts and s.edition_type == "amendment"
+        ]
+        effective_masters = [
+            s for s in statuses if s.is_effective_at_ts and s.edition_type == "master_lease"
+        ]
+        version_gap = not effective_amendments and bool(effective_masters)
+        master_fallback_ids = (
+            tuple(s.edition_id for s in effective_masters) if version_gap else ()
+        )
+
         return WindowResolutionResult(
             tenant_id=tenant_id,
             as_of=as_of,
@@ -80,7 +94,49 @@ class AmendmentExpiryService:
             edition_statuses=tuple(statuses),
             overlap_conflicts=tuple(conflicts),
             empty_state_code=empty_code,
+            version_gap=version_gap,
+            master_fallback_edition_ids=master_fallback_ids,
         )
+
+    def resolve_version_phase(self, tenant_id: str, as_of: str) -> dict[str, Any]:
+        """Classify the version phase at ``as_of``: amendment active / master fallback / none.
+
+        Used by the two-step swap flow to make the 'retire old -> ingest new' gap
+        explicit instead of silently answering from whatever edition remains.
+        """
+        tenant_editions = [
+            ed for ed in self.store.list_all_editions() if ed["tenant_id"] == tenant_id
+        ]
+        conflicts = detect_amendment_overlaps(tenant_editions)
+        conflict_ids = {c.edition_a for c in conflicts} | {c.edition_b for c in conflicts}
+        statuses = evaluate_edition_statuses(tenant_editions, as_of, conflict_ids)
+        active_amendment_ids = tuple(
+            s.edition_id for s in statuses if s.is_effective_at_ts and s.edition_type == "amendment"
+        )
+        active_master_ids = tuple(
+            s.edition_id for s in statuses if s.is_effective_at_ts and s.edition_type == "master_lease"
+        )
+        if active_amendment_ids:
+            phase = "amendment_active"
+            gap = False
+            fallback_ids: tuple[str, ...] = ()
+        elif active_master_ids:
+            phase = "master_fallback"
+            gap = True
+            fallback_ids = active_master_ids
+        else:
+            phase = "no_active_version"
+            gap = False
+            fallback_ids = ()
+        return {
+            "tenant_id": tenant_id,
+            "as_of": as_of,
+            "phase": phase,
+            "version_gap": gap,
+            "active_amendment_ids": active_amendment_ids,
+            "master_fallback_edition_ids": fallback_ids,
+            "overlap_count": len(conflicts),
+        }
 
     def expire_amendment(self, request: ExpiryMutationRequest) -> ExpiryMutationResult:
         before = self.store.get_edition(request.edition_id)

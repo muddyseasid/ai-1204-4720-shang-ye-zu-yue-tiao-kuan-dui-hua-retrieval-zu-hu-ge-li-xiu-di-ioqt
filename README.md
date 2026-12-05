@@ -7,15 +7,16 @@
 ## 核心能力与架构
 
 - **纯标准库零第三方依赖**：仅依赖 Python 3.11 标准库（`sqlite3`、`http.server`、`argparse`、`math`、`unicodedata`、`hashlib` 等），支持 Apple Silicon (arm64) 与 x86_64 跨架构秒级运行与容器部署。
-- **7 个物理独立业务子包（严格 DAG 无环）**：
+- **业务子包与模块（严格 DAG 无环；M1–M7 为 7 个物理独立子包，M8 `version_swap` 为换版收口模块）**：
   1. `section_slicer`：主合同与补充协议条款结构化切分，兼容全角金额符号（`￥１２８，５００．００` / `＄２８，４００．００`）与中英混排条款号，保留原文精确 `[char_start, char_end)` 偏移。
   2. `dialogue_anchor`：多轮法务追问中的补充协议、条款号与主题指代消解及越界法律问题初筛。
   3. `tenant_isolator`：基于 SQLite ACL 授权表的行级租户/楼宇/单元前置隔离裁剪，零可用条款安全返回显式空态码。
-  4. `amendment_expiry`：半开生效窗 `[effective_start, effective_end)` 边界判定、同租约多补充协议生效窗重叠检测、乐观锁失效墓碑写入与缓存摘要传播。
+  4. `amendment_expiry`：半开生效窗 `[effective_start, effective_end)` 边界判定、同租约多补充协议生效窗重叠检测、乐观锁失效墓碑写入与缓存摘要传播；两步换版空窗期显式退回主租约（回执带 `master_fallback_edition_ids`），重叠版本只打标不拦。
   5. `cross_reranker`：BM25 词法通道与法务概念稀疏向量余弦通道混合召回，采用 RRF 与经验分位数融合实现正数倍缩放不变排序，并接入摘要感知 SQLite 缓存。
   6. `evidence_binder`：NLL 最小化温度缩放概率校准（降低 ECE）、逐句原文字符偏移核验及显式拒答门控。
   7. `counsel_ledger`：6 跳多阶段执行追踪、防篡改 SHA-256 核证单持久化与台账汇总。
-- **SQLite WAL 跨模块状态传播**：修订失效或租户隔离权限变更均通过乐观锁版本号提交至 `src/lease_rag_broker/core/lease_store.py`，立即使陈旧检索缓存失效并在下游重算。
+- **M8 `version_swap` 原子换版与交接台账**：把「作废旧版 → 新版入库」两步收口为单事务原子替换——候选先校验（窗口合法性、与第三方在效版本重叠、版本是否已废弃/同号），失败则旧版保持生效且零写入；成功时旧版置 `superseded` 并写墓碑（永不删除）、生效窗整点裁剪、新版入库、缓存失效。重叠或已废弃版本经严格入口入库返回 `EDITION_INGEST_CONFLICT`（HTTP 409 / CLI 退出码 3）与结构化冲突说明；交接回执并列新旧**租金、违约金、生效日**（附通知期/保证金），新版未重述字段自动沿用旧值。历史核证单只追加不改写，换版后全量扫描台账、按全部引文判定影响面，受影响回执经完整流水线重估，并在 `ledger_adjudications` 中逐条写清 `changed`（改判，附新核证单）与 `maintained`（保持）。
+- **SQLite WAL 跨模块状态传播**：修订失效或租户隔离权限变更均通过乐观锁版本号提交至 `src/lease_rag_broker/core/lease_store.py`，立即使陈旧检索缓存失效并在下游重算；原子换版、交接回执与改判报告同库持久化并可跨进程重开核验。
 
 ## 快速开始
 
@@ -46,6 +47,17 @@ PYTHONPATH=src python3 -m lease_rag_broker.cli --db data/lease.sqlite3 ask \
 # 乐观锁作废补充协议
 PYTHONPATH=src python3 -m lease_rag_broker.cli --db data/lease.sqlite3 expire-amendment \
   --edition-id ED-A-AMD-2026 --expected-version 1 --reason "签署2026修订二版"
+
+# 原子换版（校验+单事务替换+交接回执+台账改判报告；数据包见 sample_data/version_swap_pack.json）
+PYTHONPATH=src python3 -m lease_rag_broker.cli --db data/lease.sqlite3 replace-edition \
+  --pack sample_data/version_swap_pack.json
+# 重叠/已废弃候选被拒绝时输出 EDITION_INGEST_CONFLICT 明细并以退出码 3 结束
+PYTHONPATH=src python3 -m lease_rag_broker.cli --db data/lease.sqlite3 replace-edition \
+  --edition-json /path/to/new_edition.json \
+  --old-edition-id ED-A-AMD-2026 --expected-version 1
+
+# 查询换版交接回执
+PYTHONPATH=src python3 -m lease_rag_broker.cli --db data/lease.sqlite3 handover --lease LEASE-A-2024-01
 
 # 乐观锁更新租户隔离授权
 PYTHONPATH=src python3 -m lease_rag_broker.cli --db data/lease.sqlite3 update-tenant-acl \

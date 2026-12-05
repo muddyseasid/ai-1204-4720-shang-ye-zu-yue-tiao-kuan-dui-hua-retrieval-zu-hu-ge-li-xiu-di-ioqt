@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from lease_rag_broker.amendment_expiry import (
@@ -33,6 +34,14 @@ from lease_rag_broker.tenant_isolator import (
     AclUpdateResult,
     TenantIsolatorService,
 )
+from lease_rag_broker.version_swap import (
+    AtomicReplaceRequest,
+    AtomicReplaceResult,
+    EditionConflictError,
+    HandoverReceipt,
+    LedgerAdjudicationReport,
+    VersionSwapService,
+)
 
 
 class CounselLedgerService:
@@ -49,6 +58,7 @@ class CounselLedgerService:
         self.anchor = DialogueAnchorService(self.policy)
         self.isolator = TenantIsolatorService(self.store, self.policy)
         self.expiry = AmendmentExpiryService(self.store, self.policy)
+        self.swap = VersionSwapService(self.store, self.policy)
         self.reranker = CrossRerankerService(self.store, self.policy)
         self.binder = EvidenceBinderService(self.policy)
 
@@ -138,6 +148,128 @@ class CounselLedgerService:
 
     def update_tenant_acl(self, request: AclUpdateRequest) -> AclUpdateResult:
         return self.isolator.update_tenant_acl(request)
+
+    # ------------------------------------------------------------------ M8 version swap
+    def replace_edition(
+        self,
+        request: AtomicReplaceRequest | dict[str, Any],
+        *,
+        adjudicate: bool | None = None,
+    ) -> AtomicReplaceResult:
+        """Atomically replace an edition and (by default) write the ledger adjudication.
+
+        The swap itself validates the candidate before any write: a conflict raises
+        :class:`EditionConflictError` and the old edition stays effective. When
+        adjudication is enabled (request flag or the ``adjudicate`` override),
+        historical receipts touching the retired edition are differentially
+        re-evaluated and a changed/maintained report is persisted.
+        """
+        req = self._coerce_swap_request(request)
+        if adjudicate is not None and adjudicate != req.adjudicate:
+            req = replace(req, adjudicate=adjudicate)
+
+        def _run_adjudication(*, mutation: dict[str, Any], handover: HandoverReceipt, switch_at: str) -> LedgerAdjudicationReport:
+            return self.adjudicate_swap(
+                swap_id=handover.swap_id,
+                lease_id=handover.lease_id,
+                tenant_id=handover.tenant_id,
+                invalidated_edition_ids={handover.old_edition_id},
+                switch_at=switch_at,
+            )
+
+        return self.swap.replace_atomically(req, adjudicator=_run_adjudication)
+
+    # Method-name aliases for the same atomic replacement workflow.
+    def swap_edition(
+        self,
+        request: AtomicReplaceRequest | dict[str, Any],
+        *,
+        adjudicate: bool | None = None,
+    ) -> AtomicReplaceResult:
+        return self.replace_edition(request, adjudicate=adjudicate)
+
+    def atomic_replace(
+        self,
+        request: AtomicReplaceRequest | dict[str, Any],
+        *,
+        adjudicate: bool | None = None,
+    ) -> AtomicReplaceResult:
+        return self.replace_edition(request, adjudicate=adjudicate)
+
+    def ingest_edition_strict(self, edition: dict[str, Any]) -> dict[str, Any]:
+        """Strict ingest that rejects overlapping or already-deprecated editions."""
+        return self.swap.ingest_strict(edition)
+
+    def adjudicate_swap(
+        self,
+        *,
+        swap_id: str,
+        lease_id: str,
+        tenant_id: str,
+        invalidated_edition_ids: set[str],
+        switch_at: str,
+    ) -> LedgerAdjudicationReport:
+        """Scan the ledger and write the changed/maintained adjudication report.
+
+        Affected receipts (citing a retired edition) are fully re-executed through
+        the broker pipeline with their original question/timestamp; the original
+        receipts remain untouched and hash-verifiable.
+        """
+
+        def _reevaluate(original: dict[str, Any]) -> dict[str, Any] | None:
+            try:
+                revised = self.ask(
+                    CounselQueryRequest(
+                        session_id=str(original.get("session_id", "RE-ADJUDICATION")),
+                        turn_id=int(original.get("turn_id", 1) or 1),
+                        tenant_id=str(original["tenant_id"]),
+                        building_id=str(original["building_id"]),
+                        as_of=str(original["as_of"]),
+                        question=str(original.get("original_question") or original.get("rewritten_query") or ""),
+                        history=(),
+                        top_k=5,
+                    )
+                )
+                return revised.to_dict()
+            except Exception:  # noqa: BLE001 - adjudication must not discard the report
+                return None
+
+        return self.swap.adjudicate_ledger(
+            lease_id=lease_id,
+            tenant_id=tenant_id,
+            swap_id=swap_id,
+            invalidated_edition_ids=set(invalidated_edition_ids),
+            switch_at=switch_at,
+            reevaluate=_reevaluate,
+        )
+
+    def reassess_ledger_after_swap(self, **kwargs: Any) -> LedgerAdjudicationReport:
+        """Alias for :meth:`adjudicate_swap` (ledger changed/maintained write-up)."""
+        return self.adjudicate_swap(**kwargs)
+
+    def reassess_ledger(self, **kwargs: Any) -> LedgerAdjudicationReport:
+        return self.adjudicate_swap(**kwargs)
+
+    def adjudicate_historical_receipts(self, **kwargs: Any) -> LedgerAdjudicationReport:
+        return self.adjudicate_swap(**kwargs)
+
+    def get_handover_receipt(self, swap_id: str) -> dict[str, Any] | None:
+        return self.store.get_handover_receipt(swap_id)
+
+    def list_handover_receipts(self, lease_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        return self.store.list_handover_receipts(lease_id=lease_id, limit=limit)
+
+    def get_adjudication_report(self, adjudication_id: str) -> dict[str, Any] | None:
+        return self.store.get_adjudication_report(adjudication_id)
+
+    def list_adjudication_reports(self, lease_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        return self.store.list_adjudication_reports(lease_id=lease_id, limit=limit)
+
+    @staticmethod
+    def _coerce_swap_request(request: AtomicReplaceRequest | dict[str, Any]) -> AtomicReplaceRequest:
+        if isinstance(request, AtomicReplaceRequest):
+            return request
+        return AtomicReplaceRequest.from_dict(request)
 
     def get_receipt(self, trace_id: str) -> dict[str, Any] | None:
         return self.store.get_counsel_receipt(trace_id)

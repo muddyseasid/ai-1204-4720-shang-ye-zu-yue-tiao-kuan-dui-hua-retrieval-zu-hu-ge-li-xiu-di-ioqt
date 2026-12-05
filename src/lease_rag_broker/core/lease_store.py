@@ -135,9 +135,37 @@ CREATE TABLE IF NOT EXISTS counsel_receipts (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS version_handover_receipts (
+    swap_id TEXT PRIMARY KEY,
+    lease_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    old_edition_id TEXT NOT NULL,
+    new_edition_id TEXT NOT NULL,
+    switch_at TEXT NOT NULL,
+    receipt_hash TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ledger_adjudications (
+    adjudication_id TEXT PRIMARY KEY,
+    swap_id TEXT,
+    lease_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    scanned_count INTEGER NOT NULL DEFAULT 0,
+    affected_count INTEGER NOT NULL DEFAULT 0,
+    changed_count INTEGER NOT NULL DEFAULT 0,
+    maintained_count INTEGER NOT NULL DEFAULT 0,
+    report_hash TEXT NOT NULL,
+    report_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_editions_lease ON amendment_editions(lease_id);
 CREATE INDEX IF NOT EXISTS idx_cache_tenant ON retrieval_cache(tenant_id, building_id);
 CREATE INDEX IF NOT EXISTS idx_receipts_tenant ON counsel_receipts(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_handover_lease ON version_handover_receipts(lease_id);
+CREATE INDEX IF NOT EXISTS idx_adjudication_lease ON ledger_adjudications(lease_id);
 """
 
 
@@ -343,6 +371,12 @@ class LeaseStore:
                 ),
             )
 
+    def get_lease_agreement(self, lease_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM lease_agreements WHERE lease_id = ?", (lease_id,)
+        ).fetchone()
+        return dict(row) if row is not None else None
+
     def upsert_amendment_edition(self, edition: dict[str, Any]) -> dict[str, Any]:
         raw_text = str(edition["raw_text"])
         content_sha = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:24]
@@ -501,6 +535,239 @@ class LeaseStore:
                 "SELECT * FROM amendment_tombstones ORDER BY tombstone_id"
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def replace_edition_atomic(
+        self,
+        old_edition_id: str,
+        expected_old_version: int,
+        new_edition: dict[str, Any],
+        reason: str,
+        expired_at: str | None = None,
+        retire_effective_end: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically retire the old edition (never DELETE) and insert its replacement.
+
+        The whole mutation runs in a single SQLite transaction: the old row is
+        bumped to ``superseded`` with an optimistic-lock guard, a tombstone is
+        appended, the new edition is inserted, and tenant caches are invalidated.
+        Any failure rolls the entire replacement back so the old edition stays
+        effective. Returns ``{"old", "new", "tombstone"}`` row dictionaries.
+        """
+        current = self.get_edition(old_edition_id)
+        if current is None:
+            raise KeyError(f"Unknown old edition_id '{old_edition_id}'")
+        actual_version = int(current["version"])
+        if actual_version != int(expected_old_version):
+            raise OptimisticLockError(
+                "amendment_edition", old_edition_id, int(expected_old_version), actual_version
+            )
+
+        new_version = actual_version + 1
+        switch_ts = expired_at or str(new_edition["effective_start"]) or utc_now_iso()
+        now = utc_now_iso()
+        raw_text = str(new_edition["raw_text"])
+        content_sha = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:24]
+        new_id = str(new_edition["edition_id"])
+        lease_id = str(new_edition["lease_id"])
+
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                UPDATE amendment_editions
+                SET status = 'superseded',
+                    version = ?,
+                    effective_end = ?,
+                    updated_at = ?
+                WHERE edition_id = ? AND version = ?
+                """,
+                (
+                    new_version,
+                    retire_effective_end or current["effective_end"],
+                    now,
+                    old_edition_id,
+                    expected_old_version,
+                ),
+            )
+            if cursor.rowcount != 1:
+                latest = self.get_edition(old_edition_id)
+                cur_ver = int(latest["version"]) if latest else -1
+                raise OptimisticLockError(
+                    "amendment_edition", old_edition_id, expected_old_version, cur_ver
+                )
+
+            tomb_cursor = self._conn.execute(
+                """
+                INSERT INTO amendment_tombstones (
+                    edition_id, lease_id, previous_version, new_version,
+                    superseded_by, reason, expired_at, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    old_edition_id,
+                    lease_id,
+                    actual_version,
+                    new_version,
+                    new_id,
+                    reason,
+                    switch_ts,
+                    now,
+                ),
+            )
+            tombstone_id = int(tomb_cursor.lastrowid or 0)
+
+            self._conn.execute(
+                """
+                INSERT INTO amendment_editions (
+                    edition_id, lease_id, edition_type, effective_start, effective_end,
+                    status, version, supersedes_id, raw_text, content_sha256,
+                    conflict_flag, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id,
+                    lease_id,
+                    new_edition.get("edition_type", "amendment"),
+                    new_edition["effective_start"],
+                    new_edition["effective_end"],
+                    new_edition.get("status", "active"),
+                    int(new_edition.get("version", 1)),
+                    new_edition.get("supersedes_id") or old_edition_id,
+                    raw_text,
+                    content_sha,
+                    int(new_edition.get("conflict_flag", 0)),
+                    now,
+                ),
+            )
+
+            lease_row = self._conn.execute(
+                "SELECT tenant_id FROM lease_agreements WHERE lease_id = ?",
+                (lease_id,),
+            ).fetchone()
+            tenant_id = str(lease_row["tenant_id"]) if lease_row is not None else str(current["tenant_id"])
+            self._conn.execute(
+                "UPDATE retrieval_cache SET invalidated = 1 WHERE tenant_id = ?",
+                (tenant_id,),
+            )
+
+        old_row = self.get_edition(old_edition_id) or {}
+        new_row = self.get_edition(new_id) or {}
+        tombstone = {
+            "tombstone_id": tombstone_id,
+            "edition_id": old_edition_id,
+            "lease_id": lease_id,
+            "previous_version": actual_version,
+            "new_version": new_version,
+            "superseded_by": new_id,
+            "reason": reason,
+            "expired_at": switch_ts,
+            "recorded_at": now,
+        }
+        return {"old": old_row, "new": new_row, "tombstone": tombstone}
+
+    def record_handover_receipt(self, receipt: dict[str, Any]) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO version_handover_receipts (
+                    swap_id, lease_id, tenant_id, old_edition_id, new_edition_id,
+                    switch_at, receipt_hash, payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    receipt["swap_id"],
+                    receipt["lease_id"],
+                    receipt["tenant_id"],
+                    receipt["old_edition_id"],
+                    receipt["new_edition_id"],
+                    receipt["switch_at"],
+                    receipt["receipt_hash"],
+                    json.dumps(receipt, ensure_ascii=False),
+                    receipt["created_at"],
+                ),
+            )
+
+    def get_handover_receipt(self, swap_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT payload_json FROM version_handover_receipts WHERE swap_id = ?",
+            (swap_id,),
+        ).fetchone()
+        return json.loads(row["payload_json"]) if row is not None else None
+
+    def list_handover_receipts(self, lease_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        if lease_id:
+            rows = self._conn.execute(
+                """
+                SELECT payload_json FROM version_handover_receipts
+                WHERE lease_id = ?
+                ORDER BY created_at ASC, swap_id ASC
+                LIMIT ?
+                """,
+                (lease_id, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT payload_json FROM version_handover_receipts
+                ORDER BY created_at ASC, swap_id ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [json.loads(r["payload_json"]) for r in rows]
+
+    def record_adjudication_report(self, report: dict[str, Any]) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO ledger_adjudications (
+                    adjudication_id, swap_id, lease_id, tenant_id,
+                    scanned_count, affected_count, changed_count, maintained_count,
+                    report_hash, report_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    report["adjudication_id"],
+                    report.get("swap_id"),
+                    report["lease_id"],
+                    report["tenant_id"],
+                    int(report["scanned_count"]),
+                    int(report["affected_count"]),
+                    int(report["changed_count"]),
+                    int(report["maintained_count"]),
+                    report["report_hash"],
+                    json.dumps(report, ensure_ascii=False),
+                    report["created_at"],
+                ),
+            )
+
+    def get_adjudication_report(self, adjudication_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT report_json FROM ledger_adjudications WHERE adjudication_id = ?",
+            (adjudication_id,),
+        ).fetchone()
+        return json.loads(row["report_json"]) if row is not None else None
+
+    def list_adjudication_reports(self, lease_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        if lease_id:
+            rows = self._conn.execute(
+                """
+                SELECT report_json FROM ledger_adjudications
+                WHERE lease_id = ?
+                ORDER BY created_at ASC, adjudication_id ASC
+                LIMIT ?
+                """,
+                (lease_id, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT report_json FROM ledger_adjudications
+                ORDER BY created_at ASC, adjudication_id ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [json.loads(r["report_json"]) for r in rows]
 
     def compute_tenant_amendment_digest(self, tenant_id: str, as_of: str) -> str:
         rows = self._conn.execute(

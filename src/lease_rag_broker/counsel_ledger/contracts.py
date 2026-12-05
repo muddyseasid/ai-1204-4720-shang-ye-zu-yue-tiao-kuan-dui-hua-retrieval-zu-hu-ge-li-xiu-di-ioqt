@@ -65,6 +65,7 @@ class CounselReceipt:
     hops: tuple[HopTrace, ...]
     receipt_hash: str
     created_at: str
+    master_fallback_edition_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -91,6 +92,7 @@ class CounselReceipt:
             "hops": [h.to_dict() for h in self.hops],
             "receipt_hash": self.receipt_hash,
             "created_at": self.created_at,
+            "master_fallback_edition_ids": list(self.master_fallback_edition_ids),
         }
 
 

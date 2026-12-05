@@ -14,17 +14,38 @@ from lease_rag_broker.amendment_expiry import ExpiryMutationRequest
 from lease_rag_broker.core import LeaseStore, OptimisticLockError, load_policy_config, utc_now_iso
 from lease_rag_broker.counsel_ledger import CounselLedgerService, CounselQueryRequest
 from lease_rag_broker.tenant_isolator import AclUpdateRequest
+from lease_rag_broker.version_swap import EditionConflictError
 
 API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "description": "Service and SQLite WAL liveness probe"},
     {"method": "GET", "path": "/routes", "description": "List available diagnostic and API routes"},
     {"method": "POST", "path": "/api/ask", "description": "Execute tenant-isolated commercial lease RAG query"},
-    {"method": "POST", "path": "/api/leases/ingest", "description": "Upsert lease agreement and amendment edition"},
+    {"method": "POST", "path": "/api/leases/ingest", "description": "Upsert lease agreement and amendment edition (overlaps flagged, not blocked)"},
+    {"method": "POST", "path": "/api/leases/ingest-strict", "description": "Strict ingest rejecting overlapping or already-deprecated editions with conflict details"},
     {"method": "POST", "path": "/api/amendments/expire", "description": "Optimistic-lock amendment expiry/supersession"},
+    {"method": "POST", "path": "/api/amendments/replace", "description": "Atomic validated version replacement with handover receipt and ledger adjudication"},
+    {"method": "POST", "path": "/api/amendments/swap", "description": "Alias of /api/amendments/replace (atomic version swap)"},
     {"method": "POST", "path": "/api/acl/update", "description": "Optimistic-lock tenant ACL isolation update"},
     {"method": "GET", "path": "/api/ledger", "description": "List counsel audit receipts and summary metrics"},
     {"method": "GET", "path": "/api/ledger/<trace_id>", "description": "Fetch a single counsel receipt with hash check"},
+    {"method": "GET", "path": "/api/handover", "description": "List version handover receipts (optional lease_id)"},
+    {"method": "GET", "path": "/api/handover/<swap_id>", "description": "Fetch a single side-by-side new/old term handover receipt"},
+    {"method": "GET", "path": "/api/adjudications", "description": "List ledger changed/maintained adjudication reports (optional lease_id)"},
+    {"method": "GET", "path": "/api/adjudications/<adjudication_id>", "description": "Fetch a single ledger adjudication report"},
 )
+
+REPLACE_PATHS = {
+    "/api/amendments/replace",
+    "/api/amendments/swap",
+    "/api/editions/replace",
+    "/api/editions/swap",
+    "/api/version-swap/replace",
+    "/api/version-swap",
+}
+STRICT_INGEST_PATHS = {
+    "/api/leases/ingest-strict",
+    "/api/editions/ingest-strict",
+}
 
 
 def dispatch_request(
@@ -93,6 +114,54 @@ def dispatch_request(
                 "overlap_conflicts": [c.to_dict() for c in overlaps],
             },
         )
+
+    if verb == "POST" and clean_path in STRICT_INGEST_PATHS:
+        edition = payload.get("edition") or payload.get("new_edition")
+        if not isinstance(edition, dict):
+            return (400, {"error": "Missing required 'edition' object"})
+        try:
+            stored = broker.ingest_edition_strict(edition)
+        except EditionConflictError as exc:
+            return (409, exc.to_dict())
+        return (
+            200,
+            {
+                "status": "ingested_strict",
+                "edition_id": stored["edition_id"],
+                "lease_id": stored["lease_id"],
+                "version": stored["version"],
+                "note": "strict validation passed: no overlap with active amendments and edition is not deprecated",
+            },
+        )
+
+    if verb == "POST" and clean_path in REPLACE_PATHS:
+        # Accept both a flat request {"new_edition": ..., ...} and a pack envelope
+        # {"replace_request": {"new_edition": ..., ...}} (sample_data/version_swap_pack.json).
+        if isinstance(payload.get("replace_request"), dict):
+            payload = dict(payload["replace_request"])
+        if not (payload.get("new_edition") or payload.get("edition")):
+            return (400, {"error": "Missing required 'new_edition' (or 'edition') object"})
+        request_payload = dict(payload)
+        request_payload.setdefault("adjudicate", True)
+        try:
+            result = broker.replace_edition(request_payload)
+        except EditionConflictError as exc:
+            return (409, exc.to_dict())
+        except OptimisticLockError as exc:
+            return (
+                409,
+                {
+                    "error": str(exc),
+                    "code": "OPTIMISTIC_LOCK_CONFLICT",
+                    "expected_version": exc.expected_version,
+                    "actual_version": exc.actual_version,
+                },
+            )
+        except KeyError as exc:
+            return (404, {"error": str(exc)})
+        except ValueError as exc:
+            return (400, {"error": str(exc)})
+        return (200, result.to_dict())
 
     if verb == "POST" and clean_path == "/api/amendments/expire":
         required = ("edition_id", "expected_version", "reason")
@@ -177,6 +246,28 @@ def dispatch_request(
                 "integrity_verified": broker.verify_receipt_integrity(trace_id),
             },
         )
+
+    if verb == "GET" and clean_path == "/api/handover":
+        lease_id = (params.get("lease_id") or [None])[0]
+        return (200, {"handovers": broker.list_handover_receipts(lease_id=lease_id)})
+
+    if verb == "GET" and clean_path.startswith("/api/handover/"):
+        swap_id = clean_path.split("/api/handover/", 1)[1]
+        handover = broker.get_handover_receipt(swap_id)
+        if handover is None:
+            return (404, {"error": f"Handover receipt not found: {swap_id}"})
+        return (200, {"handover": handover})
+
+    if verb == "GET" and clean_path == "/api/adjudications":
+        lease_id = (params.get("lease_id") or [None])[0]
+        return (200, {"reports": broker.list_adjudication_reports(lease_id=lease_id)})
+
+    if verb == "GET" and clean_path.startswith("/api/adjudications/"):
+        adjudication_id = clean_path.split("/api/adjudications/", 1)[1]
+        report = broker.get_adjudication_report(adjudication_id)
+        if report is None:
+            return (404, {"error": f"Adjudication report not found: {adjudication_id}"})
+        return (200, {"report": report})
 
     return (404, {"error": f"Route not found: {verb} {clean_path}"})
 
